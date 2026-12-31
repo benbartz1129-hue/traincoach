@@ -1607,6 +1607,9 @@ canvas { -webkit-touch-callout: none; -webkit-user-select: none; user-select: no
       <button class="nav-item" id="nav-strength" onclick="switchTab('strength')">
         <span class="nav-icon">🏋️</span>Strength
       </button>
+      <button class="nav-item" id="nav-planbuilder" onclick="switchTab('planbuilder')">
+        <span class="nav-icon">🗓️</span>My Plan
+      </button>
       <button class="nav-item" id="nav-power" onclick="switchTab('power')">
         <span class="nav-icon">⚡</span>Bike Power
       </button>
@@ -5622,8 +5625,8 @@ function renderWeekView() {
     <div class="card" style="margin-top:12px"><div class="sp-tot">${tiles}</div></div>
     <div class="card" style="margin-top:12px;padding:2px 14px">${days}</div>
     <div class="card sp-season-row" onclick="switchTab('planbuilder')">
-      ${seasonState ? `<div><b>Season plan</b><span>${seasonState.races.map(r => raceShortLabel(r)).join(' → ')} · built ${new Date(seasonState.builtAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</span></div><div style="color:var(--tri);font-size:18px">›</div>`
-        : `<div><b>Build your season plan</b><span>One tap: every week from today to race day</span></div><div style="color:var(--tri);font-size:18px">›</div>`}
+      ${wpState && wpState.weeks ? `<div><b>My plan</b><span>${wpState.weeks.length} weeks · peak ${wpState.peakHrs} h · ${wpState.peakMi} mi run</span></div><div style="color:var(--tri);font-size:18px">›</div>`
+        : `<div><b>Build your plan</b><span>Weekly totals from today to race day</span></div><div style="color:var(--tri);font-size:18px">›</div>`}
     </div>`;
 }
 function spEaseSession(id) {
