@@ -5588,14 +5588,37 @@ function renderWeekView() {
   const fmt = d => new Date(d + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   const plannedMin = plan.reduce((a, p) => a + (p.durationMin || 0), 0);
   // per-sport sessions done / planned
-  const tiles = ['swim', 'ride', 'run', 'strength'].map(sp => {
+  const oldTiles = ['swim', 'ride', 'run', 'strength'].map(sp => {
     const list = plan.filter(p => p.sport === sp); const done = list.filter(p => spDoneFor(p)).length;
     return `<div><b class="mono" style="color:${SP_SPORT_COLOR[sp]}">${done}/${list.length}</b><span>${SP_LABEL[sp].toLowerCase()}</span><div class="home-bar" style="height:4px;margin-top:5px"><i style="width:${list.length ? done / list.length * 100 : 0}%;background:${SP_SPORT_COLOR[sp]}"></i></div></div>`;
   }).join('');
+  // Plan-driven week: weekly targets, block strip, suggested sessions on open days
+  const wk = wpState && wpState.weeks ? wpWeekFor(ws) : null;
+  const wkAct = wk ? wpActuals(ws) : null;
+  let planSub = '', wkTargetsHtml = '', wkStripHtml = '';
+  if (wk) {
+    const fmtN = (x, dec) => x.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec });
+    const raceMon = spMondayOf(wpState.raceDate), wIdx = wpState.weeks.findIndex(w => w.ws === ws) + 1;
+    const toRace = wpWeeksBetween(ws, wpState.raceDate);
+    const raceLbl = ws < raceMon ? `${wpState.raceName} in ${toRace} wk` : ws === raceMon ? `${wpState.raceName} · race week` : `After ${wpState.raceName}`;
+    planSub = `${wk.kind} · ${wIdx}/${wpState.weeks.length} · ${raceLbl}`;
+    const tl = (label, did, tgt, col, unit, dec) => tgt > 0 ? `<div><b class="mono" style="color:${col}">${fmtN(did, dec)}<span style="color:var(--dim);font-weight:500"> / ${fmtN(tgt, dec)} ${unit}</span></b><span>${label}</span><div class="home-bar" style="height:4px;margin-top:5px"><i style="width:${Math.min(100, did / tgt * 100)}%;background:${col}"></i></div></div>` : '';
+    const tiles = tl('total hours', wkAct.hrs, wk.total, 'var(--tri)', 'h', 1)
+      + tl('run', wkAct.run, wk.runMi, 'var(--run)', 'mi', 1)
+      + tl('bike', wkAct.bike, wk.bikeMi, 'var(--ride)', 'mi', 0)
+      + tl('swim', wkAct.swim, wk.swimYd, 'var(--swim)', 'yd', 0);
+    const f = wk.focus || {};
+    const focusHtml = `<div class="wv-focus" style="margin-top:10px">${f.run ? `<div><b>Run</b> ${f.run}</div>` : ''}${f.bike ? `<div><b>Bike</b> ${f.bike}</div>` : ''}${f.swim ? `<div><b>Swim</b> ${f.swim}</div>` : ''}<div><b>Strength</b> 2 sessions</div></div>`;
+    wkTargetsHtml = `<div class="sp-tot" style="grid-template-columns:1fr 1fr;gap:14px 16px">${tiles}</div>${focusHtml}`;
+    const KC = { Build: '#9aa3b5', Peak: '#2fbf71', Recovery: '#8a909c', Taper: '#8b94ff', Race: '#e5484d', Bridge: '#c9a24a' };
+    wkStripHtml = `<div class="card" style="margin-top:10px;padding:10px 14px"><div style="display:flex;gap:3px">${wpState.weeks.map(w => `<i title="${w.kind} · ${wpShort(w.ws)}" onclick="calWeekStart='${w.ws}';renderWeekView()" style="flex:1;height:8px;border-radius:3px;cursor:pointer;background:${KC[w.kind] || '#666'};${w.ws === ws ? 'outline:2px solid var(--fg);outline-offset:1px;' : ''}"></i>`).join('')}</div><div class="wv-sub" style="margin-top:8px">${Object.keys(KC).map(k => `<span style="margin-right:10px"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${KC[k]};margin-right:4px"></i>${k}</span>`).join('')}</div></div>`;
+  }
   let readiness = null; try { readiness = calcReadiness(); } catch (e) {}
   const days = [0, 1, 2, 3, 4, 5, 6].map(i => {
     const d = addDaysStr(ws, i), list = plan.filter(p => p.date === d), isToday = d === today;
     const race = races.find(r => r.date === d);
+    const sug = wk && !list.length && !race && d >= today && !allActivities.some(a => (a.start_date_local || '').slice(0, 10) === d && homeSportOf(a)) ? wpDaySuggestion(wk, i, wkAct) : null;
+    const sugHtml = sug ? `<div style="flex:1;border:1px dashed var(--line);border-radius:10px;padding:8px 10px"><b style="font-weight:500;color:var(--muted)">Suggested · ${sug.title}</b><span style="display:block;font-size:11.5px;color:var(--dim)">${sug.txt}</span></div>` : '';
     const unplanned = allActivities.filter(a => (a.start_date_local || '').slice(0, 10) === d && homeSportOf(a) && !list.some(p => PLAN_SPORT_KEY[p.sport] === homeSportOf(a)));
     const rows = list.map(p => {
       const done = spDoneFor(p), missed = !done && d < today && !['rest', 'race'].includes(p.sport);
@@ -5614,15 +5637,16 @@ function renderWeekView() {
         </div>`;
     }).join('') + unplanned.map(a => `<div class="wv-ses extra"><div class="wv-bar" style="background:var(--dim)"></div><div><b style="color:var(--muted)">${a.name} <span class="wv-done">✓</span></b><span>${a.distance > 0 ? mToMi(a.distance).toFixed(1) + ' mi · ' : ''}${secToTime(a.moving_time)} · not in plan</span></div></div>`).join('');
     return `<div class="wv-day${isToday ? ' today' : ''}"><div class="wv-dn"><span>${SP_DAY[i].toUpperCase()}</span><b>${new Date(d + 'T12:00:00').getDate()}</b></div>
-      <div style="min-width:0">${rows || (race ? '' : '<div class="wv-empty">—</div>')}${race && !list.some(p => p.sport === 'race') ? `<div class="wv-ses"><div class="wv-bar" style="background:var(--tri)"></div><div><b>🏁 ${race.name}</b></div></div>` : ''}</div></div>`;
+      <div style="min-width:0">${rows || (sug ? sugHtml : (race ? '' : '<div class="wv-empty">—</div>'))}${race && !list.some(p => p.sport === 'race') ? `<div class="wv-ses"><div class="wv-bar" style="background:var(--tri)"></div><div><b>🏁 ${race.name}</b></div></div>` : ''}</div></div>`;
   }).join('');
   el.innerHTML = `
     <div class="wv-head"><button class="cal-nav-btn" onclick="calWeekShift(-1)">‹</button>
       <div style="text-align:center"><div class="wv-title">${fmt(ws)} – ${fmt(we)}</div>
-      <div class="wv-sub">${sw ? `${sw.phase} · week ${sw.n} of ${seasonState.weeks.length} · ` : ''}${fmtMin(plannedMin)} planned${ws !== spMondayOf(today) ? ` · <span class="home-link" onclick="event.stopPropagation();calWeekStart=null;renderWeekView()">this week</span>` : ''}</div></div>
+      <div class="wv-sub">${wk ? planSub : `${sw ? `${sw.phase} · week ${sw.n} of ${seasonState.weeks.length} · ` : ''}${fmtMin(plannedMin)} planned`}${ws !== spMondayOf(today) ? ` · <span class="home-link" onclick="event.stopPropagation();calWeekStart=null;renderWeekView()">this week</span>` : ''}</div></div>
       <button class="cal-nav-btn" onclick="calWeekShift(1)">›</button></div>
-    ${sw ? `<div class="wv-focus">${sw.focus}</div>` : ''}
-    <div class="card" style="margin-top:12px"><div class="sp-tot">${tiles}</div></div>
+    ${wk ? '' : (sw ? `<div class="wv-focus">${sw.focus}</div>` : '')}
+    <div class="card" style="margin-top:12px">${wk ? wkTargetsHtml : `<div class="sp-tot">${oldTiles}</div>`}</div>
+    ${wkStripHtml}
     <div class="card" style="margin-top:12px;padding:2px 14px">${days}</div>
     <div class="card sp-season-row" onclick="switchTab('planbuilder')">
       ${wpState && wpState.weeks ? `<div><b>My plan</b><span>${wpState.raceName} · ${wpState.raceKind === 'tri' ? wpState.peakHrs + ' h peak · ' : ''}${wpState.peakMi} mi run peak</span></div><div style="color:var(--tri);font-size:18px">›</div>`
@@ -6397,16 +6421,28 @@ function wpWeekTargets() {
   const swimMi = Math.round((w.swimYd || 0) / 1760 * 10) / 10;
   return { swim: swimMi, bike: w.bikeMi, run: w.runMi, strength: 2, planned: { swim: swimMi, bike: w.bikeMi, run: w.runMi }, hasPlan: true, fromPlan: true, block: w.kind };
 }
+function wpDaySuggestion(wk, i, act) {
+  const tri = wpState && wpState.raceKind === 'tri';
+  const T = tri ? [['ride', 'Sweet-spot ride'], ['swim', 'Technique swim'], ['run', 'Quality run'], ['ride', 'Endurance ride'], ['swim', 'Swim'], ['run', 'Long run'], ['ride', 'Endurance ride']]
+    : [null, ['run', 'Quality run'], null, ['run', 'Easy run'], null, ['run', 'Long run'], ['run', 'Easy run']];
+  const pick = T[i]; if (!pick) return null;
+  const [sp, title] = pick;
+  let left, txt;
+  if (sp === 'run') { left = wk.runMi - act.run; txt = `${left.toFixed(1)} mi run left this week`; }
+  else if (sp === 'ride') { left = wk.bikeMi - act.bike; txt = `${Math.round(left)} mi bike left this week`; }
+  else { left = wk.swimYd - act.swim; txt = `${Math.round(left).toLocaleString('en-US')} yd swim left this week`; }
+  return left > 0.5 ? { sport: sp, title, txt } : null;
+}
 function wpActuals(ws) {
-  const we = addDaysStr(ws, 7), out = { hrs: 0, run: 0, bike: 0 };
+  const we = addDaysStr(ws, 7), out = { hrs: 0, run: 0, bike: 0, swim: 0 };
   allActivities.forEach(a => {
     const d = (a.start_date_local || '').slice(0, 10); if (d < ws || d >= we) return;
-    const sp = homeSportOf(a); if (!sp) return;
+    const sp = homeSportOf(a); if (!sp || sp === 'Strength') return;
     out.hrs += (a.moving_time || 0) / 3600;
-    const mi = (a.distance || 0) / 1609.34;
-    if (sp === 'Run') out.run += mi; else if (sp === 'Ride') out.bike += mi;
+    const m = a.distance || 0;
+    if (sp === 'Run') out.run += m / 1609.34; else if (sp === 'Ride') out.bike += m / 1609.34; else if (sp === 'Swim') out.swim += m * 1.09361;
   });
-  return { hrs: Math.round(out.hrs * 10) / 10, run: Math.round(out.run * 10) / 10, bike: Math.round(out.bike * 10) / 10 };
+  return { hrs: Math.round(out.hrs * 10) / 10, run: Math.round(out.run * 10) / 10, bike: Math.round(out.bike * 10) / 10, swim: Math.round(out.swim) };
 }
 
 function wpInitDraft() {
