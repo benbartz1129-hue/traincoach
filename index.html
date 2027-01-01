@@ -5610,7 +5610,7 @@ function renderWeekView() {
     const f = wk.focus || {};
     const focusHtml = `<div class="wv-focus" style="margin-top:10px">${f.run ? `<div><b>Run</b> ${f.run}</div>` : ''}${f.bike ? `<div><b>Bike</b> ${f.bike}</div>` : ''}${f.swim ? `<div><b>Swim</b> ${f.swim}</div>` : ''}<div><b>Strength</b> 2 sessions</div></div>`;
     wkTargetsHtml = `<div class="sp-tot" style="grid-template-columns:1fr 1fr;gap:14px 16px">${tiles}</div>${focusHtml}`;
-    const KC = { Build: '#9aa3b5', Peak: '#2fbf71', Recovery: '#8a909c', Taper: '#8b94ff', Race: '#e5484d', Bridge: '#c9a24a' };
+    const KC = { Base: '#7aa6c2', Build: '#9aa3b5', Peak: '#2fbf71', Recovery: '#8a909c', Taper: '#8b94ff', Race: '#e5484d', Bridge: '#c9a24a' };
     wkStripHtml = `<div class="card" style="margin-top:10px;padding:10px 14px"><div style="display:flex;gap:3px">${wpState.weeks.map(w => `<i title="${w.kind} · ${wpShort(w.ws)}" onclick="calWeekStart='${w.ws}';renderWeekView()" style="flex:1;height:8px;border-radius:3px;cursor:pointer;background:${KC[w.kind] || '#666'};${w.ws === ws ? 'outline:2px solid var(--fg);outline-offset:1px;' : ''}"></i>`).join('')}</div><div class="wv-sub" style="margin-top:8px">${Object.keys(KC).map(k => `<span style="margin-right:10px"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${KC[k]};margin-right:4px"></i>${k}</span>`).join('')}</div></div>`;
   }
   let readiness = null; try { readiness = calcReadiness(); } catch (e) {}
@@ -6326,38 +6326,74 @@ function wpRow(c, ws, kind, lvl) {
   return { ws, kind, total: +hrs.toFixed(1), runMi: +mi.toFixed(1), bikeMi: +bikeMi.toFixed(1), swimYd,
     hrs: { swim: +swimHrs.toFixed(2), bike: +bikeHrs.toFixed(2), run: +runHrs.toFixed(2) }, focus: wpFocus(kind, c.isTri) };
 }
-// Build weeks up to race week (c.N weeks, last one is race week)
-function wpRaceWeeks(c) {
-  const M = c.N - 3, warnings = [];
-  const trend = (start, peak) => {
-    start = Math.max(start, 0.1);
-    const ratio = peak / start;
-    let b = ratio > 1 ? Math.ceil(Math.log(ratio) / Math.log(1.1)) : 1;
-    b = Math.max(b, M - 8, 1);                          // hold at peak at most 8 weeks
-    if (b > M - 1) { warnings.push(`Ramping to ${Math.round(peak)} takes more than ${Math.max(1, M - 1)} weeks at 10%/week, so the ramp is steeper than the cap. Lower the peak or start sooner.`); b = Math.max(1, M - 1); }
-    const g = ratio > 1 ? Math.pow(ratio, 1 / b) : 1;
-    return i => (i >= b ? peak : Math.min(peak, start * Math.pow(g, i + 1)));
-  };
-  const tH = c.isTri ? trend(c.startHrs, c.peakHrs) : null;
-  const tM = trend(c.startMi, c.peakMi);
+// Periodized shape, worked backward from race week:
+//   race week 30% · 2 taper weeks (70%, 50%) · peak block (2 weeks at 100%)
+//   before that: Base (flat, easy) then Build ramping ≤10%/week to ~92%, with a cutback every 4th week
+function wpShape(N, s, peakLen) {
+  const R = N - 1, kinds = new Array(N).fill(''), lv = new Array(N).fill(0);
+  kinds[R] = 'Race'; lv[R] = 0.3;
+  kinds[R - 1] = 'Taper'; lv[R - 1] = 0.5;
+  kinds[R - 2] = 'Taper'; lv[R - 2] = 0.7;
+  const peakStart = R - 2 - peakLen;
+  if (peakStart < 1) return null;
+  for (let i = peakStart; i < R - 2; i++) { kinds[i] = 'Peak'; lv[i] = 1; }
+  const E = peakStart - 1, S = Math.min(Math.max(s, 0.3), 0.92);
+  // cutback every 4th week counting back from the last build week (never week 1)
+  const isCut = i => i > 0 && (E - i) > 0 && (E - i) % 4 === 3;
+  // ramp advances only on non-cutback weeks: 0.92 at the end, ÷1.08 per step back, floor at start fitness
+  const nc = []; for (let i = 0; i <= E; i++) if (!isCut(i)) nc.push(i);
+  const level = new Map(); let u = 0.92;
+  for (let k = nc.length - 1; k >= 0; k--) { level.set(nc[k], Math.max(u, S)); u /= 1.08; }
+  for (let i = 0; i <= E; i++) {
+    if (isCut(i)) {
+      const prev = nc.filter(j => j < i).pop();
+      kinds[i] = 'Recovery'; lv[i] = 0.75 * level.get(prev);
+    } else {
+      const raw = level.get(i) === S && nc.indexOf(i) >= 0 && (0.92 / Math.pow(1.08, nc.length - 1 - nc.indexOf(i))) < S;
+      kinds[i] = raw ? 'Base' : 'Build'; lv[i] = level.get(i);
+    }
+  }
+  return { kinds, lv };
+}
+// Rule check for any shape (AI or template). Returns {ok, reason}.
+function wpValidate(weeks, N, peakLen) {
+  const fail = reason => ({ ok: false, reason });
+  if (!Array.isArray(weeks) || weeks.length !== N) return fail(`expected ${N} weeks`);
+  const K = weeks.map(w => w.kind), P = weeks.map(w => +w.pct);
+  const allowed = ['Base', 'Build', 'Recovery', 'Peak', 'Taper', 'Race'];
+  for (let i = 0; i < N; i++) {
+    if (!allowed.includes(K[i])) return fail(`unknown week type ${K[i]}`);
+    if (!(P[i] > 0 && P[i] <= 1.0001)) return fail(`week ${i + 1} volume out of range`);
+  }
+  if (K[N - 1] !== 'Race') return fail('last week must be race week');
+  if (K[N - 2] !== 'Taper' || K[N - 3] !== 'Taper') return fail('needs two taper weeks before race week');
+  const pk = K.map((k, i) => k === 'Peak' ? i : -1).filter(i => i >= 0);
+  if (pk.length !== peakLen) return fail(`peak must be ${peakLen} weeks, got ${pk.length}`);
+  if (!pk.every((v, j) => v === N - 3 - peakLen + j)) return fail('peak must sit directly before the taper');
+  if (pk.some(i => P[i] < 0.95)) return fail('peak weeks must be at peak volume');
+  const peakStart = N - 3 - peakLen;
+  let run = 0;
+  for (let i = 0; i < peakStart; i++) {
+    if (K[i] === 'Recovery') run = 0; else run++;
+    if (run > 4) return fail('more than 4 weeks in a row without a cutback');
+  }
+  // week-over-week growth between non-recovery weeks (skipping cutbacks) must stay within 10%
+  let prevNC = -1;
+  for (let i = 0; i < N; i++) {
+    if (K[i] === 'Recovery' || K[i] === 'Taper' || K[i] === 'Race') continue;
+    if (prevNC >= 0 && ['Base', 'Build', 'Peak'].includes(K[i]) && ['Base', 'Build', 'Peak'].includes(K[prevNC]) && P[i] / P[prevNC] > 1.1)
+      return fail(`week ${i + 1} jumps more than 10%`);
+    prevNC = i;
+  }
+  return { ok: true };
+}
+function wpRaceWeeks(c, shape) {
   const weeks = [];
   for (let i = 0; i < c.N; i++) {
-    const ws = addDaysStr(c.monday, 7 * i);
-    let kind, f = 1, base;
-    if (i < M) {
-      const rec = i > 0 && (i + 1) % 4 === 0;
-      const atPeak = (c.isTri ? tH(i) >= c.peakHrs - 1e-6 : true) && tM(i) >= c.peakMi - 1e-6;
-      kind = rec ? 'Recovery' : atPeak ? 'Peak' : 'Build';
-      if (rec) f = 0.7;
-      base = c.isTri ? tH(i) : tM(i);
-    } else {
-      kind = i < M + 2 ? 'Taper' : 'Race';
-      f = i === M ? 0.7 : i === M + 1 ? 0.45 : 0.3;
-      base = c.isTri ? c.peakHrs : c.peakMi;
-    }
-    weeks.push(wpRow(c, ws, kind, base * f));
+    const ws = addDaysStr(c.monday, 7 * i), base = c.isTri ? c.peakHrs : c.peakMi;
+    weeks.push(wpRow(c, ws, shape.kinds[i], base * shape.lv[i]));
   }
-  return { weeks, warnings };
+  return { weeks, warnings: [] };
 }
 function wpFocus(kind, isTri) {
   const ftp = (() => { try { return pwCurrentFtp(); } catch (e) { return null; } })();
@@ -6365,6 +6401,7 @@ function wpFocus(kind, isTri) {
   const F = {
     Build: { run: '1 quality session (intervals or tempo) + 1 long run', bike: '1 sweet-spot ride' + w(0.88, 0.94) + ' + 1 endurance ride', swim: '2 sessions, technique and drills' },
     Peak: { run: '1 quality session + 1 long run at peak', bike: '1 sweet-spot ride' + w(0.88, 0.94) + ' + 1 endurance ride', swim: '2 sessions, steady' },
+    Base: { run: 'easy runs + 1 long run, no quality', bike: 'endurance rides' + w(0.56, 0.75), swim: '2 sessions, technique and drills' },
     Recovery: { run: 'easy runs only, no quality', bike: 'endurance only' + w(0.56, 0.75), swim: '2 easy sessions' },
     Taper: { run: '1 short sharpening session, rest easy', bike: 'short ride with a few race-pace efforts', swim: '2 short sessions' },
     Race: { run: 'race week, shakeout only', bike: 'race week, shakeout only', swim: 'race week, shakeout only' },
@@ -6377,7 +6414,7 @@ function wpCtx(isTri, d, fit) {
 }
 
 // Whole plan: race plan + bridge to the next race (if there's room)
-function wpCompute(d) {
+function wpCompute(d, shapeOverride) {
   const up = wpUpcoming();
   const race = up.find(r => String(r.id) === String(d.raceId)) || up[0];
   if (!race) return { error: 'Add an upcoming race first.' };
@@ -6391,15 +6428,17 @@ function wpCompute(d) {
   if (isTri) { peakHrs = Math.min(band.hi, Math.max(band.lo, d.peakHrs)); peakMi = peakHrs * c.runShare * 3600 / c.runPace; }
   const startMi = fit.runMi > 0 ? Math.min(fit.runMi, peakMi) : (isTri ? peakMi * 0.4 : WP_RUN[peakMi].start);
   const startHrs = isTri ? (fit.hours > 0 ? Math.min(fit.hours, peakHrs) : band.lo) : 0;
-  const seg = wpRaceWeeks({ ...c, N, monday, startHrs, startMi, peakHrs, peakMi });
-  const warnings = [...seg.warnings];
-  const weeks = [...seg.weeks];
+  const start = isTri ? startHrs / peakHrs : startMi / peakMi;
+  const shape = shapeOverride || wpShape(N, start, 2);
+  if (!shape) return { error: 'Not enough weeks for a full plan. Pick a later race.' };
+  const weeks = [...wpRaceWeeks({ ...c, N, monday, peakHrs, peakMi }, shape).weeks];
+  const warnings = [];
   let bridge = null;
   const next = up.find(r => r.date > race.date);
   if (next) {
     const G = wpWeeksBetween(race.date, next.date);
     if (G >= 8) {
-      const L = Math.min(4, Math.max(2, G - 6));                         // leave ≥6 weeks for the next plan
+      const L = Math.min(4, Math.max(2, G - 6));
       const cap = isTri ? (fit.hours > 0 ? fit.hours : band.lo) : (fit.runMi > 0 ? fit.runMi : WP_RUN[peakMi].start);
       const b0 = 0.45 * (isTri ? peakHrs : peakMi);
       for (let j = 0; j < L; j++) {
@@ -6409,7 +6448,38 @@ function wpCompute(d) {
       bridge = { weeks: L, to: { name: next.name, date: next.date, kind: wpRaceKind(next) } };
     } else warnings.push(`${race.name} and ${next.name} are ${G} weeks apart, so there's no room for a bridge. Build the next plan after ${race.name}.`);
   }
-  return { weeks, warnings, N, race, isTri, peakHrs, peakMi, bridge };
+  return { weeks, warnings, N, race, isTri, peakHrs, peakMi, bridge, shape, start };
+}
+
+// AI writes the shape from the reference rules and the entered races; the rule check decides if it's used
+async function wpAIShape(c, d) {
+  const tri = c.isTri, N = c.N, race = c.race;
+  const others = wpUpcoming().filter(r => r.id !== race.id).map(r => `${r.name} (${wpRaceKind(r) === 'tri' ? 'triathlon' : 'running'}, ${r.date})`).join('; ');
+  const recent = races.filter(r => r.date < localDateStr() && r.date >= addDaysStr(localDateStr(), -42)).map(r => `${r.name} on ${r.date}`).join('; ');
+  const prompt = `Design a ${N}-week ${tri ? 'triathlon' : 'running'} block ending in race week.
+Week 1 starts ${spMondayOf(localDateStr())}. Target race: ${race.name} on ${race.date}.
+Other entered races after today: ${others || 'none'}.
+Recent races in the last 6 weeks: ${recent || 'none'}.
+Starting fitness is about ${Math.round(c.start * 100)}% of peak. Express each week's volume as a fraction of peak ("pct", 0 to 1).
+Reference structure: 80/20 triathlon hour tiers and Pfitzinger 18-week run plans, which use build-then-cutback cycles, a short peak, a 2–3 week taper, and race week at low volume.
+Rules (all must hold):
+1. Exactly ${N} weeks in order. The last is kind "Race" at pct 0.3.
+2. The two weeks before race week are kind "Taper" (about 0.7, then 0.5).
+3. Exactly 2 weeks of kind "Peak" at pct 1.0, directly before the taper. Do not hold peak volume longer.
+4. Before the peak: "Base" (easy volume for building fitness) then "Build". Week-over-week increases between non-recovery weeks are at most 10%.
+5. A "Recovery" week at least every 4th week, and never more than 4 weeks in a row without one.
+6. If a recent race is in the last 6 weeks, start with one or two Recovery weeks.
+7. If another race falls inside this block, treat it as a tune-up: a Recovery week at that point, not a new peak.
+Return ONLY JSON: {"summary":"one sentence on the shape and why","weeks":[{"kind":"Base|Build|Recovery|Peak|Taper|Race","pct":0.00}, ...]}`;
+  const text = await callClaude({
+    model: 'claude-sonnet-4-6', max_tokens: 3000,
+    system: 'You design endurance training block shapes from published plan structure. Return only JSON.',
+    messages: [{ role: 'user', content: prompt }]
+  }, 'weekly_plan');
+  const m = text.match(/\{[\s\S]*\}/);
+  if (!m) throw new Error('no JSON in AI reply');
+  const j = JSON.parse(m[0]);
+  return { summary: j.summary || '', weeks: j.weeks || [] };
 }
 
 function wpWeekFor(ws) { return wpState && wpState.weeks ? wpState.weeks.find(w => w.ws === ws) || null : null; }
@@ -6493,15 +6563,29 @@ function renderWeeklyPicker() {
     <div class="sp-preview">${pv.N} weeks to ${race.name}${pv.bridge ? ` · then a ${pv.bridge.weeks}-week bridge to ${pv.bridge.to.name}` : ''}</div>
     ${pv.warnings.map(w => `<div class="sp-warn">⚠ ${w}</div>`).join('')}
     <div class="card" style="padding:12px 14px;margin-top:10px">${pv.weeks.filter((w, i) => i % 2 === 0 || w.kind === 'Taper' || w.kind === 'Race' || w.bridge).map(w => `<div class="wp-prev"><span>${wpShort(w.ws)}</span><b>${w.kind}</b><span class="mono">${isTri ? w.total + ' h · ' : ''}${w.runMi} mi run</span></div>`).join('')}</div>`}
-    <button class="add-race-btn" style="margin-top:14px;padding:14px;font-size:14px;${pv.error ? 'opacity:.5' : ''}" ${pv.error ? 'disabled' : ''} onclick="wpBuild()">Build my plan</button>
+    <button id="wp-build-btn" class="add-race-btn" style="margin-top:14px;padding:14px;font-size:14px;${pv.error ? 'opacity:.5' : ''}" ${pv.error ? 'disabled' : ''} onclick="wpBuild()">Build my plan</button><div style="text-align:center;font-size:10.5px;color:var(--dim);margin-top:6px">The AI writes the phases when you build. The preview shows the template.</div>
     ${wpState ? `<button class="race-del-link" style="display:block;margin:10px auto 0" onclick="wpDraft=null;initSeasonPage()">Cancel</button>` : ''}
     <div style="text-align:center;font-size:10px;color:var(--dim);margin-top:12px;line-height:1.6">${isTri ? 'Triathlon hours: 80/20 Triathlon 70.3 levels. ' : 'Run peaks: Pfitzinger 18-week plans. '}Weekly growth is capped at 10%, a convention, not from these sources.</div>`;
 }
 
-function wpBuild() {
+async function wpBuild() {
   if (!wpDraft) return;
-  const c = wpCompute(wpDraft);
-  if (c.error) return;
+  const btn = document.getElementById('wp-build-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Building…'; }
+  const tmpl = wpCompute(wpDraft);
+  if (tmpl.error) { renderWeeklyPicker(); return; }
+  let shape = null, source = 'template', note = 'Template plan. The AI plan was not used.';
+  try {
+    const ai = await wpAIShape(tmpl, wpDraft);
+    const v = wpValidate(ai.weeks, tmpl.N, 2);
+    if (v.ok) {
+      shape = { kinds: ai.weeks.map(w => w.kind), lv: ai.weeks.map(w => +w.pct) };
+      source = 'ai';
+      note = (ai.summary ? ai.summary + ' ' : '') + 'Written by AI from the reference plans, and checked against the rules.';
+    } else note = `The AI plan failed a rule check (${v.reason}), so the template plan was used.`;
+  } catch (e) { note = 'AI was unavailable, so the template plan was used.'; }
+  const c = shape ? wpCompute(wpDraft, shape) : tmpl;
+  if (c.error) { renderWeeklyPicker(); return; }
   try { if (typeof seasonState !== 'undefined' && seasonState) localStorage.setItem('brb_season_backup', JSON.stringify(seasonState)); } catch (e) {}
   const today = localDateStr(), before = trainingPlan.length;
   trainingPlan = trainingPlan.filter(p => !(p.src === 'season' && p.date >= today));
@@ -6509,7 +6593,7 @@ function wpBuild() {
   seasonState = null; try { localStorage.removeItem(SEASON_KEY); } catch (e) {}
   wpState = { raceId: c.race.id, raceName: c.race.name, raceDate: c.race.date, raceKind: wpRaceKind(c.race), tier: wpDraft.tier,
     peakHrs: c.isTri ? c.peakHrs : null, peakMi: Math.round(c.peakMi), swimShare: wpDraft.swimShare, runShare: wpDraft.runShare,
-    warnings: c.warnings, bridge: c.bridge, weeks: c.weeks, built: new Date().toISOString() };
+    warnings: c.warnings, bridge: c.bridge, weeks: c.weeks, source, note, built: new Date().toISOString() };
   wpSave(); wpDraft = null;
   renderWeeklyPlan();
   try { refreshAfterPlanChange(); } catch (e) {}
@@ -6521,7 +6605,7 @@ function renderWeeklyPlan() {
   const thisMon = spMondayOf(localDateStr());
   const cur = wpWeekFor(thisMon), act = cur ? wpActuals(thisMon) : null;
   const bar = (did, goal, col) => `<div class="wp-bar"><i style="width:${goal > 0 ? Math.min(100, did / goal * 100) : 0}%;background:${col}"></i></div>`;
-  const kindCol = { Build: 'var(--tri)', Peak: 'var(--ride)', Recovery: '#8a8aa0', Taper: '#8b94ff', Race: 'var(--warn)', Bridge: 'var(--mar)' };
+  const kindCol = { Base: '#7aa6c2', Build: 'var(--tri)', Peak: 'var(--ride)', Recovery: '#8a8aa0', Taper: '#8b94ff', Race: 'var(--warn)', Bridge: 'var(--mar)' };
   let rows = '', bridgeHead = false;
   S.weeks.forEach(w => {
     if (w.bridge && !bridgeHead) { bridgeHead = true; rows += `<div class="wp-head">Bridge${S.bridge ? ' to ' + S.bridge.to.name : ''}</div>`; }
@@ -6542,6 +6626,7 @@ function renderWeeklyPlan() {
       <div class="wp-focus"><div><b>Run</b> ${cur.focus.run}</div>${isTri ? `<div><b>Bike</b> ${cur.focus.bike}</div><div><b>Swim</b> ${cur.focus.swim}</div>` : ''}<div><b>Strength</b> 2 sessions</div></div>
     </div>` : ''}
     ${(S.warnings || []).map(w => `<div class="sp-warn">⚠ ${w}</div>`).join('')}
+    ${S.note ? `<div class="note" style="font-size:11px;color:var(--muted);margin:10px 2px">${S.note}</div>` : ''}
     <div class="home-lbl">Weeks <span style="text-transform:none;letter-spacing:0;color:var(--dim)">targets · done so far</span></div>
     <div class="card" style="padding:4px 14px">${rows}</div>
     <div style="display:flex;gap:10px;margin-top:14px"><button class="race-del-link" style="flex:1" onclick="wpDraft=wpInitDraft();renderWeeklyPicker()">Rebuild</button></div>
