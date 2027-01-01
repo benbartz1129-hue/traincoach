@@ -5625,7 +5625,7 @@ function renderWeekView() {
     <div class="card" style="margin-top:12px"><div class="sp-tot">${tiles}</div></div>
     <div class="card" style="margin-top:12px;padding:2px 14px">${days}</div>
     <div class="card sp-season-row" onclick="switchTab('planbuilder')">
-      ${wpState && wpState.weeks ? `<div><b>My plan</b><span>${wpState.weeks.length} weeks · peak ${wpState.peakHrs} h · ${wpState.peakMi} mi run</span></div><div style="color:var(--tri);font-size:18px">›</div>`
+      ${wpState && wpState.weeks ? `<div><b>My plan</b><span>${wpState.raceName} · ${wpState.raceKind === 'tri' ? wpState.peakHrs + ' h peak · ' : ''}${wpState.peakMi} mi run peak</span></div><div style="color:var(--tri);font-size:18px">›</div>`
         : `<div><b>Build your plan</b><span>Weekly totals from today to race day</span></div><div style="color:var(--tri);font-size:18px">›</div>`}
     </div>`;
 }
@@ -6249,71 +6249,93 @@ function renderPowerLink() {
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-// WEEKLY PLAN — weekly totals per sport, built from published templates:
-//  • triathlon hours band: 80/20 Triathlon 70.3 levels 1–3 (TrainingPeaks)
-//  • run peak mileage: Pfitzinger 18-week tiers (55 / 70 / 87 / 107 mi)
-//  • every 4th week is a recovery week at 70%; taper the last 2 weeks before the race
-//  • weekly growth capped at 10% (convention, not from a source); hold at peak up to 8 weeks
-// Only totals are stored. No day placement.
+// MY PLAN — one plan for your next race, by race type. Weekly totals only, no days.
+//  • Triathlon race → 80/20 Triathlon 70.3 hours tier (swim / bike / run hours); run miles at your pace
+//  • Running race   → Pfitzinger 18-week run mileage tier (miles only)
+//  • Every 4th week recovers to 70%; the last 2 weeks before race week taper; peak held ≤ 8 weeks
+//  • Growth ≤ 10%/week (a convention, not from the sources)
+//  • Bridge after the race (2–4 weeks): post-race recovery, then ≤10%/week back toward current fitness
 // ══════════════════════════════════════════════════════════════════════════
 const WP_KEY = 'brb_weekly_plan';
 const WP_TIER = { 1: { lo: 6, hi: 11, label: 'Level 1 · 6–11 h/wk' }, 2: { lo: 7, hi: 13, label: 'Level 2 · 7–13 h/wk' }, 3: { lo: 7, hi: 15, label: 'Level 3 · 7–15 h/wk' } };
-const WP_RUN = { 55: { start: 33, label: 'Pfitzinger 18/55' }, 70: { start: 54, label: 'Pfitzinger 18/70' }, 87: { start: 65, label: 'Pfitzinger 18/85' }, 107: { start: 80, label: 'Pfitzinger 18/105' } };
+const WP_RUN = { 55: { start: 33, label: 'Pfitzinger 18-week · 55 mi peak' }, 70: { start: 54, label: 'Pfitzinger 18-week · 70 mi peak' }, 87: { start: 65, label: 'Pfitzinger 18-week · 87 mi peak' }, 107: { start: 80, label: 'Pfitzinger 18-week · 107 mi peak' } };
 let wpState = (() => { try { return JSON.parse(localStorage.getItem(WP_KEY) || 'null'); } catch (e) { return null; } })();
 let wpDraft = null;
 
 function wpSave() { wpState.updatedAt = new Date().toISOString(); try { localStorage.setItem(WP_KEY, JSON.stringify(wpState)); } catch (e) {} kvSet(WP_KEY, wpState); }
 function wpMergeCloud(c) {
   if (!c || !c.weeks) return;
-  if (!wpState || (c.updatedAt || '') > (wpState.updatedAt || '')) { wpState = c; try { localStorage.setItem(WP_KEY, JSON.stringify(c)); } catch (e) {} if (currentTab === 'planbuilder') initSeasonPage(); }
+  if (!wpState || (c.updatedAt || '') > (wpState.updatedAt || '')) {
+    wpState = c; try { localStorage.setItem(WP_KEY, JSON.stringify(c)); } catch (e) {}
+    if (currentTab === 'planbuilder') initSeasonPage();
+  }
+}
+function wpShort(x) { return new Date(x + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' }); }
+function wpRaceKind(r) { return r && r.type === 'triathlon' ? 'tri' : 'run'; }
+function wpUpcoming() { return races.filter(r => r.date >= localDateStr()).sort((a, b) => a.date.localeCompare(b.date)); }
+function wpWeeksBetween(a, b) { return Math.round((new Date(spMondayOf(b) + 'T12:00:00') - new Date(spMondayOf(a) + 'T12:00:00')) / (7 * 86400000)); }
+function wpSuggestTier(hrs) { return hrs && hrs < 7 ? 1 : hrs && hrs <= 10 ? 2 : hrs ? 3 : 1; }
+// Swim and run shares default to your last 8 weeks of Strava
+function wpHistoryShares() {
+  const since = addDaysStr(localDateStr(), -56);
+  let sw = 0, bk = 0, rn = 0;
+  allActivities.forEach(a => {
+    if ((a.start_date_local || '').slice(0, 10) < since) return;
+    const t = a.moving_time || 0, sp = homeSportOf(a);
+    if (sp === 'Swim') sw += t; else if (sp === 'Ride') bk += t; else if (sp === 'Run') rn += t;
+  });
+  const tot = sw + bk + rn;
+  return {
+    swimShare: Math.round((sw + bk > 0 ? Math.min(0.3, Math.max(0.05, sw / (sw + bk))) : 0.15) * 100) / 100,
+    runShare: Math.round((tot > 0 ? Math.min(0.5, Math.max(0.2, rn / tot)) : 0.3) * 100) / 100,
+  };
 }
 
-// Peak tiers → weeks. Returns { weeks, warnings } or { error }.
-function wpCompute(d) {
-  const fit = spFitness();
-  const monday = spMondayOf(localDateStr()), raceMon = spMondayOf(d.raceDate);
-  const N = Math.round((new Date(raceMon + 'T12:00:00') - new Date(monday + 'T12:00:00')) / (7 * 86400000)) + 1;
-  if (N < 6) return { error: 'That race is less than 6 weeks away. Pick a later race.' };
-  const warnings = [];
-  const band = WP_TIER[d.tier];
-  const peakHrs = Math.min(band.hi, Math.max(band.lo, d.peakHrs));
-  const peakMi = d.peakMi, runPace = fit.runPace || 600, rideMph = fit.rideMph || 16, swimPer100 = fit.swimPer100 || 130;
-  const runStart = fit.runMi > 0 ? Math.min(fit.runMi, peakMi) : WP_RUN[peakMi].start;
-  const hrsStart = fit.hours > 0 ? Math.min(fit.hours, peakHrs) : band.lo;
-  const peakRunHrs = peakMi * runPace / 3600;
-  if (peakRunHrs > peakHrs * 0.6) warnings.push(`At your run pace, ${peakMi} mi takes about ${peakRunHrs.toFixed(1)} h of your ${peakHrs} h peak (${Math.round(peakRunHrs / peakHrs * 100)}%). Lower the run peak or raise the hours, or the swim and bike will be squeezed.`);
-  const M = N - 3;                                       // pre-taper weeks (indices 0..M-1)
-  const plan = (start, peak) => {
-    const ratio = peak / start;
-    let b0 = ratio > 1 ? Math.ceil(Math.log(ratio) / Math.log(1.1)) : 1;
-    let b = Math.max(b0, M - 8, 1);                      // hold at peak at most 8 weeks
-    if (b > M - 1) { b = Math.max(1, M - 1); warnings.push(`Peak ${Math.round(peak)} can't be reached by ${b + 1} weeks of ramp. The peak is lower than requested.`); }
-    const g = ratio > 1 ? Math.pow(ratio, 1 / b) : 1;
-    return (i) => { if (i >= b) return peak; return Math.min(peak, start * Math.pow(g, i + 1)); };
-  };
-  const trendH = plan(hrsStart, peakHrs), trendR = plan(runStart, peakMi);
-  const recovery = i => i > 0 && (i + 1) % 4 === 0;
-  const share = d.swimShare;
-  const weeks = [];
-  for (let i = 0; i < N; i++) {
-    const ws = addDaysStr(monday, 7 * i);
-    let kind, f = 1;
-    if (i < M) { kind = recovery(i) ? 'Recovery' : (trendH(i) >= peakHrs - 1e-6 && trendR(i) >= peakMi - 1e-6 ? 'Peak' : 'Build'); if (recovery(i)) f = 0.7; }
-    else if (i === M) { kind = 'Taper'; f = 0.7; }
-    else if (i === M + 1) { kind = 'Taper'; f = 0.45; }
-    else { kind = 'Race'; f = 0.3; }
-    const hTot = i < M ? trendH(i) * f : (i === M ? peakHrs * 0.7 : i === M + 1 ? peakHrs * 0.45 : peakHrs * 0.3);
-    const mi = i < M ? trendR(i) * f : (i === M ? peakMi * 0.7 : i === M + 1 ? peakMi * 0.45 : peakMi * 0.3);
-    const runHrs = mi * runPace / 3600;
-    const sb = Math.max(0.5, hTot - runHrs);
-    const swimHrs = sb * share, bikeHrs = sb * (1 - share);
-    weeks.push({ ws, kind, hrs: { swim: +swimHrs.toFixed(2), bike: +bikeHrs.toFixed(2), run: +runHrs.toFixed(2) }, total: +hTot.toFixed(1),
-      runMi: +mi.toFixed(1), bikeMi: +(bikeHrs * rideMph).toFixed(1), swimYd: Math.round(swimHrs * 3600 / swimPer100 * 100 / 50) * 50, focus: wpFocus(kind) });
-  }
-  return { weeks, warnings, N, peakHrs, peakMi, raceDate: d.raceDate };
+// One week's targets. lvl = hours for triathlon, miles for running.
+function wpRow(c, ws, kind, lvl) {
+  let hrs, mi, runHrs, swimHrs = 0, bikeHrs = 0, bikeMi = 0, swimYd = 0;
+  if (c.isTri) {
+    hrs = lvl; runHrs = hrs * c.runShare; mi = runHrs * 3600 / c.runPace;
+    const sb = hrs - runHrs; swimHrs = sb * c.swimShare; bikeHrs = sb * (1 - c.swimShare);
+    bikeMi = bikeHrs * c.rideMph; swimYd = Math.round(swimHrs * 3600 / c.swimPer100 * 100 / 50) * 50;
+  } else { mi = lvl; hrs = mi * c.runPace / 3600; runHrs = hrs; }
+  return { ws, kind, total: +hrs.toFixed(1), runMi: +mi.toFixed(1), bikeMi: +bikeMi.toFixed(1), swimYd,
+    hrs: { swim: +swimHrs.toFixed(2), bike: +bikeHrs.toFixed(2), run: +runHrs.toFixed(2) }, focus: wpFocus(kind, c.isTri) };
 }
-// One line per sport, by block. Watt ranges come from FTP when known.
-function wpFocus(kind) {
+// Build weeks up to race week (c.N weeks, last one is race week)
+function wpRaceWeeks(c) {
+  const M = c.N - 3, warnings = [];
+  const trend = (start, peak) => {
+    start = Math.max(start, 0.1);
+    const ratio = peak / start;
+    let b = ratio > 1 ? Math.ceil(Math.log(ratio) / Math.log(1.1)) : 1;
+    b = Math.max(b, M - 8, 1);                          // hold at peak at most 8 weeks
+    if (b > M - 1) { warnings.push(`Ramping to ${Math.round(peak)} takes more than ${Math.max(1, M - 1)} weeks at 10%/week, so the ramp is steeper than the cap. Lower the peak or start sooner.`); b = Math.max(1, M - 1); }
+    const g = ratio > 1 ? Math.pow(ratio, 1 / b) : 1;
+    return i => (i >= b ? peak : Math.min(peak, start * Math.pow(g, i + 1)));
+  };
+  const tH = c.isTri ? trend(c.startHrs, c.peakHrs) : null;
+  const tM = trend(c.startMi, c.peakMi);
+  const weeks = [];
+  for (let i = 0; i < c.N; i++) {
+    const ws = addDaysStr(c.monday, 7 * i);
+    let kind, f = 1, base;
+    if (i < M) {
+      const rec = i > 0 && (i + 1) % 4 === 0;
+      const atPeak = (c.isTri ? tH(i) >= c.peakHrs - 1e-6 : true) && tM(i) >= c.peakMi - 1e-6;
+      kind = rec ? 'Recovery' : atPeak ? 'Peak' : 'Build';
+      if (rec) f = 0.7;
+      base = c.isTri ? tH(i) : tM(i);
+    } else {
+      kind = i < M + 2 ? 'Taper' : 'Race';
+      f = i === M ? 0.7 : i === M + 1 ? 0.45 : 0.3;
+      base = c.isTri ? c.peakHrs : c.peakMi;
+    }
+    weeks.push(wpRow(c, ws, kind, base * f));
+  }
+  return { weeks, warnings };
+}
+function wpFocus(kind, isTri) {
   const ftp = (() => { try { return pwCurrentFtp(); } catch (e) { return null; } })();
   const w = (a, b) => ftp ? ` (${Math.round(a * ftp)}–${Math.round(b * ftp)} W)` : '';
   const F = {
@@ -6322,102 +6344,136 @@ function wpFocus(kind) {
     Recovery: { run: 'easy runs only, no quality', bike: 'endurance only' + w(0.56, 0.75), swim: '2 easy sessions' },
     Taper: { run: '1 short sharpening session, rest easy', bike: 'short ride with a few race-pace efforts', swim: '2 short sessions' },
     Race: { run: 'race week, shakeout only', bike: 'race week, shakeout only', swim: 'race week, shakeout only' },
-  }[kind];
-  return F;
+    Bridge: { run: 'easy running with a few strides', bike: 'endurance only' + w(0.56, 0.75), swim: 'easy technique sessions' },
+  }[kind] || {};
+  return isTri ? F : { run: F.run };
 }
+function wpCtx(isTri, d, fit) {
+  return { isTri, runPace: fit.runPace || 600, rideMph: fit.rideMph || 16, swimPer100: fit.swimPer100 || 130, swimShare: d.swimShare, runShare: d.runShare };
+}
+
+// Whole plan: race plan + bridge to the next race (if there's room)
+function wpCompute(d) {
+  const up = wpUpcoming();
+  const race = up.find(r => String(r.id) === String(d.raceId)) || up[0];
+  if (!race) return { error: 'Add an upcoming race first.' };
+  const fit = spFitness(), isTri = wpRaceKind(race) === 'tri';
+  const monday = spMondayOf(localDateStr());
+  const N = wpWeeksBetween(localDateStr(), race.date) + 1;
+  if (N < 6) return { error: `${race.name} is less than 6 weeks away. Pick a later race.` };
+  const c = wpCtx(isTri, d, fit);
+  const band = WP_TIER[d.tier] || WP_TIER[2];
+  let peakHrs = 0, peakMi = d.peakMi;
+  if (isTri) { peakHrs = Math.min(band.hi, Math.max(band.lo, d.peakHrs)); peakMi = peakHrs * c.runShare * 3600 / c.runPace; }
+  const startMi = fit.runMi > 0 ? Math.min(fit.runMi, peakMi) : (isTri ? peakMi * 0.4 : WP_RUN[peakMi].start);
+  const startHrs = isTri ? (fit.hours > 0 ? Math.min(fit.hours, peakHrs) : band.lo) : 0;
+  const seg = wpRaceWeeks({ ...c, N, monday, startHrs, startMi, peakHrs, peakMi });
+  const warnings = [...seg.warnings];
+  const weeks = [...seg.weeks];
+  let bridge = null;
+  const next = up.find(r => r.date > race.date);
+  if (next) {
+    const G = wpWeeksBetween(race.date, next.date);
+    if (G >= 8) {
+      const L = Math.min(4, Math.max(2, G - 6));                         // leave ≥6 weeks for the next plan
+      const cap = isTri ? (fit.hours > 0 ? fit.hours : band.lo) : (fit.runMi > 0 ? fit.runMi : WP_RUN[peakMi].start);
+      const b0 = 0.45 * (isTri ? peakHrs : peakMi);
+      for (let j = 0; j < L; j++) {
+        const lvl = j === 0 ? b0 : Math.min(Math.max(cap, b0), b0 * Math.pow(1.1, j));
+        weeks.push({ ...wpRow(c, addDaysStr(monday, 7 * (N + j)), j === 0 ? 'Recovery' : 'Bridge', lvl), bridge: true });
+      }
+      bridge = { weeks: L, to: { name: next.name, date: next.date, kind: wpRaceKind(next) } };
+    } else warnings.push(`${race.name} and ${next.name} are ${G} weeks apart, so there's no room for a bridge. Build the next plan after ${race.name}.`);
+  }
+  return { weeks, warnings, N, race, isTri, peakHrs, peakMi, bridge };
+}
+
 function wpWeekFor(ws) { return wpState && wpState.weeks ? wpState.weeks.find(w => w.ws === ws) || null : null; }
-// Used by the home week card: this week's weekly targets, in the units it already shows
+// Home week card: this week's targets in the units it already shows
 function wpWeekTargets() {
   if (!wpState || !wpState.weeks) return null;
   const w = wpWeekFor(spMondayOf(localDateStr()));
   if (!w) return null;
-  const fit = spFitness(), swimMph = 3600 / (fit.swimPer100 || 130) * 100 / 1760;
-  const swimMi = w.hrs.swim * swimMph;
-  return { swim: Math.round(swimMi * 10) / 10 || 0, bike: w.bikeMi, run: w.runMi, strength: 2,
-    planned: { swim: Math.round(swimMi * 10) / 10, bike: w.bikeMi, run: w.runMi }, hasPlan: true, fromPlan: true, block: w.kind };
+  const swimMi = Math.round((w.swimYd || 0) / 1760 * 10) / 10;
+  return { swim: swimMi, bike: w.bikeMi, run: w.runMi, strength: 2, planned: { swim: swimMi, bike: w.bikeMi, run: w.runMi }, hasPlan: true, fromPlan: true, block: w.kind };
 }
-
-// Actual week totals from Strava
 function wpActuals(ws) {
-  const we = addDaysStr(ws, 7), out = { hrs: 0, run: 0, bike: 0, swim: 0 };
+  const we = addDaysStr(ws, 7), out = { hrs: 0, run: 0, bike: 0 };
   allActivities.forEach(a => {
     const d = (a.start_date_local || '').slice(0, 10); if (d < ws || d >= we) return;
     const sp = homeSportOf(a); if (!sp) return;
     out.hrs += (a.moving_time || 0) / 3600;
     const mi = (a.distance || 0) / 1609.34;
-    if (sp === 'Run') out.run += mi; else if (sp === 'Ride') out.bike += mi; else if (sp === 'Swim') out.swim += (a.distance || 0) / 1609.34;
+    if (sp === 'Run') out.run += mi; else if (sp === 'Ride') out.bike += mi;
   });
-  return { hrs: Math.round(out.hrs * 10) / 10, run: Math.round(out.run * 10) / 10, bike: Math.round(out.bike * 10) / 10, swim: Math.round(out.swim * 100) / 100 };
+  return { hrs: Math.round(out.hrs * 10) / 10, run: Math.round(out.run * 10) / 10, bike: Math.round(out.bike * 10) / 10 };
 }
 
-function wpSuggestTier(hrs) { return hrs && hrs < 7 ? 1 : hrs && hrs <= 10 ? 2 : hrs ? 3 : 1; }
 function wpInitDraft() {
-  const fit = spFitness();
-  const up = races.filter(r => r.date >= localDateStr()).sort((a, b) => a.date.localeCompare(b.date));
-  const tier = wpSuggestTier(fit.hours);
-  // default swim share from the last 8 weeks of Strava: swim hours / (swim + bike hours)
-  const since = addDaysStr(localDateStr(), -56);
-  let sh = 0, bh = 0;
-  allActivities.forEach(a => { const d = (a.start_date_local || '').slice(0, 10); if (d < since) return; if (homeSportOf(a) === 'Swim') sh += a.moving_time || 0; if (homeSportOf(a) === 'Ride') bh += a.moving_time || 0; });
-  const share = sh > 0 && bh > 0 ? Math.min(0.3, Math.max(0.05, sh / (sh + bh))) : 0.15;   // no swim history → 15% default
-  return { raceId: up.length ? up[0].id : null, raceDate: up.length ? up[0].date : null, tier, peakHrs: WP_TIER[tier].hi, peakMi: 70, swimShare: Math.round(share * 100) / 100 };
+  const fit = spFitness(), next = wpUpcoming()[0] || null, tier = wpSuggestTier(fit.hours), sh = wpHistoryShares();
+  return { raceId: next ? next.id : null, tier, peakHrs: WP_TIER[tier].hi, peakMi: 70, swimShare: sh.swimShare, runShare: sh.runShare };
 }
-function wpSetDraft(k, v) { if (!wpDraft) wpDraft = wpInitDraft(); wpDraft[k] = v; if (k === 'tier') { wpDraft.peakHrs = WP_TIER[v].hi; } if (k === 'raceId') { const r = races.find(x => x.id == v); wpDraft.raceDate = r ? r.date : null; wpDraft.raceId = r ? r.id : null; } renderWeeklyPicker(); }
+function wpSetDraft(k, v) {
+  if (!wpDraft) wpDraft = wpInitDraft();
+  wpDraft[k] = v;
+  if (k === 'tier') wpDraft.peakHrs = WP_TIER[v].hi;
+  renderWeeklyPicker();
+}
 
 function renderWeeklyPicker() {
   const el = document.getElementById('planbuilder-content'); if (!el) return;
   if (!wpDraft) wpDraft = wpInitDraft();
-  const d = wpDraft, fit = spFitness();
-  const up = races.filter(r => r.date >= localDateStr()).sort((a, b) => a.date.localeCompare(b.date));
-  const band = WP_TIER[d.tier];
-  const preview = d.raceDate ? wpCompute(d) : null;
-  const swimPer100 = fit.swimPer100 || 130;
+  const d = wpDraft, up = wpUpcoming();
+  if (!up.length) {
+    el.innerHTML = `<div class="home-greet"><h1>Your plan</h1><p>Add an upcoming race first.</p></div><button class="add-race-btn" onclick="switchTab('races')">Go to Races</button>`;
+    return;
+  }
+  const race = up.find(r => String(r.id) === String(d.raceId)) || up[0];
+  const isTri = wpRaceKind(race) === 'tri';
+  const band = WP_TIER[d.tier] || WP_TIER[2];
+  const pv = wpCompute({ ...d, raceId: race.id });
+  const dateStr = x => new Date(x + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
   el.innerHTML = `
-    <div class="home-greet"><h1>Your plan</h1><p>Weekly totals that build to a peak, no daily schedule</p></div>
-    <div class="home-lbl">Suggested starting point <span style="text-transform:none;letter-spacing:0;color:var(--dim)">last 4 weeks from Strava</span></div>
-    <div class="card"><div class="sp-tot"><div><b class="mono">${fit.hours || 0}h</b><span>per week</span></div><div><b class="mono">${fit.runMi || 0}</b><span>run mi</span></div><div><b class="mono">${fit.rideMi || 0}</b><span>bike mi</span></div><div><b class="mono">${fit.swimMi || 0}</b><span>swim mi</span></div></div>
-      <div style="font-size:11.5px;color:var(--muted);margin-top:10px;line-height:1.5">Suggested tier: <b style="color:var(--text)">Level ${wpSuggestTier(fit.hours)}</b> — you can change it below.</div></div>
-
-    <div class="home-lbl">Race</div>
+    <div class="home-greet"><h1>Your plan</h1><p>${isTri ? 'Triathlon' : 'Running'} plan for your next race</p></div>
+    <div class="home-lbl">Next race</div>
     <div class="card" style="padding:12px 14px">
-      ${up.length ? `<select class="wp-sel" onchange="wpSetDraft('raceId', this.value)">${up.map(r => `<option value="${r.id}" ${r.id == d.raceId ? 'selected' : ''}>${r.name} · ${new Date(r.date + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</option>`).join('')}</select>` : `<div style="font-size:12.5px;color:var(--muted)">Add an upcoming race first.</div>`}
+      ${up.length > 1 ? `<select class="wp-sel" onchange="wpSetDraft('raceId', this.value)">${up.map(r => `<option value="${r.id}" ${String(r.id) === String(race.id) ? 'selected' : ''}>${r.name} · ${wpRaceKind(r) === 'tri' ? 'Triathlon' : 'Running'} · ${dateStr(r.date)}</option>`).join('')}</select>`
+        : `<div style="font-size:13px"><b>${race.name}</b> · ${isTri ? 'Triathlon' : 'Running'} · ${dateStr(race.date)}</div>`}
     </div>
-
+    ${isTri ? `
     <div class="home-lbl">Triathlon hours <span style="text-transform:none;letter-spacing:0;color:var(--dim)">80/20 level</span></div>
     <div class="card" style="padding:12px 14px">
       <div class="wp-seg">${[1, 2, 3].map(t => `<button class="${d.tier === t ? 'on' : ''}" onclick="wpSetDraft('tier', ${t})">Level ${t}</button>`).join('')}</div>
       <div style="font-size:11.5px;color:var(--muted);margin:8px 0 4px">${band.label}</div>
       <div class="wp-slider"><span>Peak week</span><input type="range" min="${band.lo}" max="${band.hi}" step="0.5" value="${d.peakHrs}" oninput="this.nextElementSibling.textContent=this.value+' h'" onchange="wpSetDraft('peakHrs', +this.value)"><b class="mono">${d.peakHrs} h</b></div>
       <div class="wp-slider"><span>Swim share</span><input type="range" min="5" max="30" step="1" value="${Math.round(d.swimShare * 100)}" oninput="this.nextElementSibling.textContent=this.value+'%'" onchange="wpSetDraft('swimShare', this.value / 100)"><b class="mono">${Math.round(d.swimShare * 100)}%</b></div>
-      <div style="font-size:10.5px;color:var(--dim);margin-top:6px;line-height:1.5">Swim and bike share the non-run hours. Your recent split is the default. The sources don't give a split, so this one is yours to set.</div>
-    </div>
-
-    <div class="home-lbl">Run peak <span style="text-transform:none;letter-spacing:0;color:var(--dim)">Pfitzinger marathon tiers</span></div>
+      <div class="wp-slider"><span>Run share</span><input type="range" min="20" max="50" step="1" value="${Math.round(d.runShare * 100)}" oninput="this.nextElementSibling.textContent=this.value+'%'" onchange="wpSetDraft('runShare', this.value / 100)"><b class="mono">${Math.round(d.runShare * 100)}%</b></div>
+      <div style="font-size:10.5px;color:var(--dim);margin-top:6px;line-height:1.5">Shares default to your last 8 weeks of Strava (swim share is of swim + bike). The sources don't give a split, so these are yours to set.</div>
+    </div>` : `
+    <div class="home-lbl">Run peak <span style="text-transform:none;letter-spacing:0;color:var(--dim)">Pfitzinger tiers</span></div>
     <div class="card" style="padding:12px 14px"><div class="wp-seg wp-4">${Object.keys(WP_RUN).map(m => `<button class="${d.peakMi == m ? 'on' : ''}" onclick="wpSetDraft('peakMi', ${m})"><b>${m}</b><span>mi/wk</span></button>`).join('')}</div>
-      <div style="font-size:10.5px;color:var(--dim);margin-top:8px">${WP_RUN[d.peakMi].label} · starts from ${WP_RUN[d.peakMi].start} mi/wk</div></div>
-
-    ${preview && preview.error ? `<div class="sp-warn">⚠ ${preview.error}</div>` : preview ? `
-    <div class="sp-preview">${preview.N} weeks · peaks at ${preview.peakHrs} h and ${preview.peakMi} mi/wk</div>
-    ${preview.warnings.map(w => `<div class="sp-warn">⚠ ${w}</div>`).join('')}
-    <div class="card" style="padding:12px 14px;margin-top:10px">${preview.weeks.filter((w, i) => i % 2 === 0 || w.kind === 'Taper' || w.kind === 'Race').map(w => `<div class="wp-prev"><span>${new Date(w.ws + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</span><b>${w.kind}</b><span class="mono">${w.total} h · ${w.runMi} mi run</span></div>`).join('')}</div>` : ''}
-
-    <button class="add-race-btn" style="margin-top:14px;padding:14px;font-size:14px;${preview && !preview.error ? '' : 'opacity:.5'}" ${preview && !preview.error ? '' : 'disabled'} onclick="wpBuild()">Build my plan</button>
+      <div style="font-size:10.5px;color:var(--dim);margin-top:8px">${WP_RUN[d.peakMi].label} · starts from ${WP_RUN[d.peakMi].start} mi/wk</div></div>`}
+    ${pv.error ? `<div class="sp-warn">⚠ ${pv.error}</div>` : `
+    <div class="sp-preview">${pv.N} weeks to ${race.name}${pv.bridge ? ` · then a ${pv.bridge.weeks}-week bridge to ${pv.bridge.to.name}` : ''}</div>
+    ${pv.warnings.map(w => `<div class="sp-warn">⚠ ${w}</div>`).join('')}
+    <div class="card" style="padding:12px 14px;margin-top:10px">${pv.weeks.filter((w, i) => i % 2 === 0 || w.kind === 'Taper' || w.kind === 'Race' || w.bridge).map(w => `<div class="wp-prev"><span>${wpShort(w.ws)}</span><b>${w.kind}</b><span class="mono">${isTri ? w.total + ' h · ' : ''}${w.runMi} mi run</span></div>`).join('')}</div>`}
+    <button class="add-race-btn" style="margin-top:14px;padding:14px;font-size:14px;${pv.error ? 'opacity:.5' : ''}" ${pv.error ? 'disabled' : ''} onclick="wpBuild()">Build my plan</button>
     ${wpState ? `<button class="race-del-link" style="display:block;margin:10px auto 0" onclick="wpDraft=null;initSeasonPage()">Cancel</button>` : ''}
-    <div style="text-align:center;font-size:10px;color:var(--dim);margin-top:12px;line-height:1.6">Triathlon hours: 80/20 Triathlon 70.3 levels. Run peaks: Pfitzinger 18-week plans.<br>Weekly growth is capped at 10%, which is a convention, not from these sources.</div>`;
+    <div style="text-align:center;font-size:10px;color:var(--dim);margin-top:12px;line-height:1.6">${isTri ? 'Triathlon hours: 80/20 Triathlon 70.3 levels. ' : 'Run peaks: Pfitzinger 18-week plans. '}Weekly growth is capped at 10%, a convention, not from these sources.</div>`;
 }
 
 function wpBuild() {
-  if (!wpDraft || !wpDraft.raceDate) return;
+  if (!wpDraft) return;
   const c = wpCompute(wpDraft);
   if (c.error) return;
-  // Start fresh: archive the old day-by-day season plan and remove its future sessions
   try { if (typeof seasonState !== 'undefined' && seasonState) localStorage.setItem('brb_season_backup', JSON.stringify(seasonState)); } catch (e) {}
-  const today = localDateStr();
-  const before = trainingPlan.length;
+  const today = localDateStr(), before = trainingPlan.length;
   trainingPlan = trainingPlan.filter(p => !(p.src === 'season' && p.date >= today));
   if (trainingPlan.length !== before) savePlan();
   seasonState = null; try { localStorage.removeItem(SEASON_KEY); } catch (e) {}
-  wpState = { draft: { ...wpDraft }, raceDate: wpDraft.raceDate, tier: wpDraft.tier, peakHrs: c.peakHrs, peakMi: c.peakMi, warnings: c.warnings, weeks: c.weeks, built: new Date().toISOString() };
+  wpState = { raceId: c.race.id, raceName: c.race.name, raceDate: c.race.date, raceKind: wpRaceKind(c.race), tier: wpDraft.tier,
+    peakHrs: c.isTri ? c.peakHrs : null, peakMi: Math.round(c.peakMi), swimShare: wpDraft.swimShare, runShare: wpDraft.runShare,
+    warnings: c.warnings, bridge: c.bridge, weeks: c.weeks, built: new Date().toISOString() };
   wpSave(); wpDraft = null;
   renderWeeklyPlan();
   try { refreshAfterPlanChange(); } catch (e) {}
@@ -6425,40 +6481,40 @@ function wpBuild() {
 
 function renderWeeklyPlan() {
   const el = document.getElementById('planbuilder-content'); if (!el) return;
-  const today = localDateStr(), thisMon = spMondayOf(today);
-  const S = wpState;
-  const cur = wpWeekFor(thisMon);
-  const act = cur ? wpActuals(thisMon) : null;
-  const bar = (did, goal, col) => { const p = goal > 0 ? Math.min(100, did / goal * 100) : 0; return `<div class="wp-bar"><i style="width:${p}%;background:${col}"></i></div>`; };
-  const kindCol = { Build: 'var(--tri)', Peak: 'var(--ride)', Recovery: '#8a8aa0', Taper: '#8b94ff', Race: 'var(--warn)' };
-  const rows = S.weeks.map(w => {
+  const S = wpState, isTri = S.raceKind === 'tri';
+  const thisMon = spMondayOf(localDateStr());
+  const cur = wpWeekFor(thisMon), act = cur ? wpActuals(thisMon) : null;
+  const bar = (did, goal, col) => `<div class="wp-bar"><i style="width:${goal > 0 ? Math.min(100, did / goal * 100) : 0}%;background:${col}"></i></div>`;
+  const kindCol = { Build: 'var(--tri)', Peak: 'var(--ride)', Recovery: '#8a8aa0', Taper: '#8b94ff', Race: 'var(--warn)', Bridge: 'var(--mar)' };
+  let rows = '', bridgeHead = false;
+  S.weeks.forEach(w => {
+    if (w.bridge && !bridgeHead) { bridgeHead = true; rows += `<div class="wp-head">Bridge${S.bridge ? ' to ' + S.bridge.to.name : ''}</div>`; }
     const isNow = w.ws === thisMon, past = w.ws < thisMon;
     const a = past || isNow ? wpActuals(w.ws) : null;
-    return `<div class="wp-row${isNow ? ' now' : ''}${past ? ' past' : ''}">
-      <div class="wp-hd"><span>${new Date(w.ws + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</span><b style="color:${kindCol[w.kind]}">${w.kind}</b><span class="mono">${w.total} h · ${w.runMi} mi</span></div>
-      ${a ? `<div class="wp-act">Done so far: ${a.hrs} h · ${a.run} mi run · ${a.bike} mi bike</div>` : ''}
-    </div>`;
-  }).join('');
-  const race = races.find(r => r.date === S.raceDate);
+    rows += `<div class="wp-row${isNow ? ' now' : ''}${past ? ' past' : ''}"><div class="wp-hd"><span>${wpShort(w.ws)}</span><b style="color:${kindCol[w.kind] || 'var(--muted)'}">${w.kind}</b><span class="mono">${isTri ? w.total + ' h · ' : ''}${w.runMi} mi run</span></div>${a ? `<div class="wp-act">Done so far: ${isTri ? a.hrs + ' h · ' : ''}${a.run} mi run${isTri ? ' · ' + a.bike + ' mi bike' : ''}</div>` : ''}</div>`;
+  });
+  const tiles = isTri
+    ? `<div><b class="mono">${cur.total} h</b><span>target · ${cur.kind}</span></div><div><b class="mono">${cur.runMi}</b><span>run mi</span></div><div><b class="mono">${cur.bikeMi}</b><span>bike mi</span></div><div><b class="mono">${Math.round(cur.swimYd)}</b><span>swim yd</span></div>`
+    : `<div><b class="mono">${cur.runMi}</b><span>run mi · ${cur.kind}</span></div><div><b class="mono">${cur.total}</b><span>hours</span></div>`;
   el.innerHTML = `
-    <div class="home-greet"><h1>Your plan</h1><p>${race ? race.name + ' · ' : ''}${S.weeks.length} weeks to race day</p></div>
+    <div class="home-greet"><h1>Your plan</h1><p>${S.raceName} · ${isTri ? 'Triathlon' : 'Running'} · ${wpShort(S.raceDate)}</p></div>
     ${cur ? `<div class="home-lbl">This week</div>
     <div class="card" style="padding:14px 16px">
-      <div class="sp-tot"><div><b class="mono">${cur.total} h</b><span>target · ${cur.kind}</span></div><div><b class="mono">${cur.runMi}</b><span>run mi</span></div><div><b class="mono">${cur.bikeMi}</b><span>bike mi</span></div><div><b class="mono">${Math.round(cur.swimYd)}</b><span>swim yd</span></div></div>
+      <div class="sp-tot">${tiles}</div>
       <div class="wp-prog"><span>Run ${act.run} / ${cur.runMi} mi</span>${bar(act.run, cur.runMi, 'var(--run)')}
-        <span>Bike ${act.bike} / ${cur.bikeMi} mi</span>${bar(act.bike, cur.bikeMi, 'var(--ride)')}
-        <span>Total ${act.hrs} / ${cur.total} h</span>${bar(act.hrs, cur.total, 'var(--tri)')}</div>
-      <div class="wp-focus"><div><b>Run</b> ${cur.focus.run}</div><div><b>Bike</b> ${cur.focus.bike}</div><div><b>Swim</b> ${cur.focus.swim}</div><div><b>Strength</b> 2 sessions</div></div>
+        ${isTri ? `<span>Bike ${act.bike} / ${cur.bikeMi} mi</span>${bar(act.bike, cur.bikeMi, 'var(--ride)')}<span>Total ${act.hrs} / ${cur.total} h</span>${bar(act.hrs, cur.total, 'var(--tri)')}` : ''}</div>
+      <div class="wp-focus"><div><b>Run</b> ${cur.focus.run}</div>${isTri ? `<div><b>Bike</b> ${cur.focus.bike}</div><div><b>Swim</b> ${cur.focus.swim}</div>` : ''}<div><b>Strength</b> 2 sessions</div></div>
     </div>` : ''}
-    ${S.warnings && S.warnings.length ? S.warnings.map(w => `<div class="sp-warn">⚠ ${w}</div>`).join('') : ''}
+    ${(S.warnings || []).map(w => `<div class="sp-warn">⚠ ${w}</div>`).join('')}
     <div class="home-lbl">Weeks <span style="text-transform:none;letter-spacing:0;color:var(--dim)">targets · done so far</span></div>
     <div class="card" style="padding:4px 14px">${rows}</div>
     <div style="display:flex;gap:10px;margin-top:14px"><button class="race-del-link" style="flex:1" onclick="wpDraft=wpInitDraft();renderWeeklyPicker()">Rebuild</button></div>
-    <div style="text-align:center;font-size:10px;color:var(--dim);margin-top:12px;line-height:1.6">Recovery every 4th week (70%). Taper the last 2 weeks before race week.</div>`;
+    <div style="text-align:center;font-size:10px;color:var(--dim);margin-top:12px;line-height:1.6">Recovery every 4th week (70%). Taper the last 2 weeks before race week.${S.bridge ? ` Bridge: 2–4 weeks after ${S.raceName}, then ≤10%/week back toward your current fitness.` : ''}</div>`;
 }
 
 function initSeasonPageWeekly() {
-  if (wpState && wpState.weeks) return renderWeeklyPlan();
+  const last = wpState && wpState.weeks && wpState.weeks[wpState.weeks.length - 1];
+  if (last && last.ws >= spMondayOf(localDateStr())) return renderWeeklyPlan();
   renderWeeklyPicker();
 }
 
