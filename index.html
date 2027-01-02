@@ -3477,6 +3477,21 @@ function renderDashboard(d) {
   try { pushWidgetSnapshot(d); } catch (e) { console.warn('widget snapshot', e); }
 }
 
+// Today from the weekly plan when there's no day-by-day session for today.
+// Returns { title, detail, sport } or null when no weekly plan covers today.
+function wpTodayCard(todayStr) {
+  if (!wpState || !wpState.weeks) return null;
+  const ws = spMondayOf(todayStr), wk = wpWeekFor(ws);
+  if (!wk) return null;
+  const i = (new Date(todayStr + 'T12:00:00').getDay() + 6) % 7;
+  const act = wpActuals(ws);
+  const sug = wpDaySuggestion(wk, i, act);
+  if (sug) return { title: sug.title, detail: `Suggested from your plan · ${sug.txt}`, sport: sug.sport };
+  const left = wk.runMi - act.run > 0.5 || wk.bikeMi - act.bike > 0.5 || wk.swimYd - act.swim > 0.5;
+  if (!left) return { title: 'Week target met', detail: 'Easy or optional only, or rest.', sport: 'rest' };
+  return { title: 'Rest day', detail: 'Recovery is part of the plan.', sport: 'rest' };
+}
+
 // ── iOS WIDGET SNAPSHOT ───────────────────────────────────────────────────
 // The home screen widget (Scriptable) can't run this app, so the app publishes a small summary of
 // the home page to KV ('brb_widget'); functions/widget serves it. Only pushed when it changed
@@ -3492,6 +3507,7 @@ function buildWidgetSnapshot(d) {
   const today = doneInfo ? { title: doneInfo.title, detail: doneInfo.detail.slice(0, 80), sport: 'done', swapped: !!doneInfo.swapped }
     : workouts.length ? { title: planTitle(workouts[0]), detail: (workouts[0].detail || '').slice(0, 80), sport: (workouts[0].sport || 'run').toLowerCase(), more: workouts.length - 1 }
     : sessions.length ? { title: 'Rest day', detail: 'Recovery is part of the plan.', sport: 'rest' }
+    : (!doneToday && wpTodayCard(todayStr)) ? wpTodayCard(todayStr)
     : { title: doneToday ? 'Done for today' : 'Nothing planned', detail: '', sport: doneToday ? 'done' : 'none' };
   today.done = doneToday;
 
@@ -3627,8 +3643,14 @@ function homeTodayCardHtml() {
   } else if (sessions.length) {
     icon = '😴'; tint = HOME_SPORT_TINT.rest; title = 'Rest day'; detail = 'Recovery is part of the plan.';
   } else {
-    icon = '📅'; tint = HOME_SPORT_TINT.rest; title = 'Nothing planned';
-    detail = `<span class="home-link" onclick="event.stopPropagation();switchTab('planbuilder')">Build your plan →</span>`;
+    const wt = wpTodayCard(todayStr);
+    if (wt) {
+      icon = wt.sport === 'rest' ? '😴' : sportEmoji(wt.sport); tint = HOME_SPORT_TINT[wt.sport] || HOME_SPORT_TINT.rest;
+      title = wt.title; detail = wt.detail;
+    } else {
+      icon = '📅'; tint = HOME_SPORT_TINT.rest; title = 'Nothing planned';
+      detail = `<span class="home-link" onclick="event.stopPropagation();switchTab('planbuilder')">Build your plan →</span>`;
+    }
   }
   return `<div class="card home-hero" onclick="switchTab('today')">
       <div class="home-hero-row">
